@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class MaterialType(str, Enum):
@@ -24,7 +24,7 @@ class StructuralMaterial(BaseModel):
     son los que todo solver necesita; las resistencias son opcionales según el
     material.
     """
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     name: str
     material_type: MaterialType
@@ -37,3 +37,9 @@ class StructuralMaterial(BaseModel):
     damping_ratio: float | None = Field(
         default=None, ge=0.0, le=1.0, description="Razón de amortiguamiento (fracción del crítico)."
     )
+
+    @model_validator(mode="after")
+    def _fu_not_below_fy(self) -> StructuralMaterial:
+        if self.Fy_MPa is not None and self.Fu_MPa is not None and self.Fu_MPa < self.Fy_MPa:
+            raise ValueError("Fu_MPa no puede ser menor que Fy_MPa")
+        return self

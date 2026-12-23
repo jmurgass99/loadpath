@@ -29,7 +29,7 @@ def generar() -> list[InternalForces]:
                 n = -420.0 * esc if barra.startswith("P") else -35.0 * esc
                 v = (60.0 - 30.0 * x) * esc if barra == "D-1" else 25.0 * esc
                 m = (120.0 * x - 15.0 * x ** 2) * esc if barra == "D-1" else (-50.0 + 25.0 * x) * esc
-                out.append(InternalForces(member_id=f"{barra}@{combo}", station_m=x, N_kN=n, Vz_kN=v, Mz_kNm=m))
+                out.append(InternalForces(member_id=barra, combination=combo, station_m=x, N_kN=n, Vz_kN=v, Mz_kNm=m))
     return out
 
 
@@ -52,7 +52,7 @@ def main() -> None:
 
     env: dict[str, dict[str, float]] = {}
     for f in leidas:
-        barra = f.member_id.split("@")[0]
+        barra = f.member_id
         e = env.setdefault(barra, {"N": 0.0, "Vz": 0.0, "Mz": 0.0})
         e["N"], e["Vz"], e["Mz"] = max(e["N"], abs(f.N_kN)), max(e["Vz"], abs(f.Vz_kN)), max(e["Mz"], abs(f.Mz_kNm))
     print(f"  {'barra':6} {'|N| máx [kN]':>12} {'|V_z| máx [kN]':>14} {'|M_z| máx [kN·m]':>16}")

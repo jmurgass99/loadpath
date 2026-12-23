@@ -1,7 +1,7 @@
 """Secciones de barra (frame sections)."""
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class FrameSection(BaseModel):
@@ -20,7 +20,7 @@ class FrameSection(BaseModel):
       - La flexión débil (generalmente My_kNm, momento sobre el eje local y / 2) 
         se resiste con las propiedades del eje débil y (Iy_mm4, Sy_mm3, Zy_mm3).
     """
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     name: str
     A_mm2: float = Field(gt=0, description="Área de la sección (mm²).")
@@ -40,6 +40,15 @@ class FrameSection(BaseModel):
     Iy_eff_mm4: float | None = Field(default=None, gt=0, description="Inercia eficaz eje débil y Clase 4 (mm⁴).")
     Sx_eff_mm3: float | None = Field(default=None, gt=0, description="Módulo elástico eficaz eje fuerte x Clase 4 (mm³).")
     Sy_eff_mm3: float | None = Field(default=None, gt=0, description="Módulo elástico eficaz eje débil y Clase 4 (mm³).")
+
+    @model_validator(mode="after")
+    def _effective_not_above_gross(self) -> FrameSection:
+        """La sección eficaz es la bruta menos lo abollado: nunca puede ser mayor."""
+        for name in ("A_{}mm2", "Ix_{}mm4", "Iy_{}mm4", "Sx_{}mm3", "Sy_{}mm3"):
+            eff, gross = getattr(self, name.format("eff_")), getattr(self, name.format(""))
+            if eff is not None and gross is not None and eff > gross * (1 + 1e-6):
+                raise ValueError(f"{name.format('eff_')} no puede superar a {name.format('')}")
+        return self
 
     @property
     def I_strong_axis_mm4(self) -> float:
