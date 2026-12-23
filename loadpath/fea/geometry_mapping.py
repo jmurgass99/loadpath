@@ -160,10 +160,10 @@ class _Element:
             if 0.0 < x0 < self.L:
                 moment = max(moment, abs(-M0 + V0 * x0 + 0.5 * self.q * x0 ** 2))
 
-        # Deformada exacta (Hermite más solución particular de q), muestreada en 21 puntos
+        # Deformada exacta (Hermite más solución particular de q), muestreada en 201 puntos
         v0, t0, v1, t1 = semi_rigid_member_displacements(
             self.kb, self.fb, ul[[1, 2, 4, 5]], *self.springs)
-        s = np.linspace(0.0, 1.0, 21)
+        s = np.linspace(0.0, 1.0, 201)
         L = self.L
         v = (v0 * (1 - 3 * s**2 + 2 * s**3) + t0 * L * (s - 2 * s**2 + s**3)
              + v1 * (3 * s**2 - 2 * s**3) + t1 * L * (s**3 - s**2)
@@ -263,7 +263,8 @@ def _classify_line(inp: SemanticFrameInput, line_id: int) -> str:
     """Clase de la unión menos rígida de la barra, o `not_classified` en pilares.
 
     Los límites 0,5 y 8/25 son de uniones viga-pilar y usan EI/L de la viga; las
-    bases de pilar tienen criterio propio en la norma, que aquí no se comprueba.
+    bases de pilar tienen criterio propio, en `classify_column_base_ec3`, que en
+    pórticos arriostrados necesita una esbeltez que este modelo no conoce.
     """
     if line_id not in inp.end_springs_kNm_rad:
         return "rigid"

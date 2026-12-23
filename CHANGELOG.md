@@ -8,6 +8,8 @@ Correcciones que cambian resultados numéricos del solver de pórticos.
 - Los máximos de momento y desplazamiento incluyen el interior de cada subelemento; ya no dependen de `divisions`.
 - `max_displacement_mm` es el módulo del desplazamiento, no |ux| + |uz|.
 - Nuevo campo `braced` (por defecto `False`, k_b = 25). Antes se clasificaba siempre como arriostrado. Los pilares con resorte devuelven `not_classified`.
+- `classify_connection_ec3` admite `Kb_over_Kc`: con menos de 0,1 una unión de pórtico no arriostrado no puede ser rígida. Nueva `classify_column_base_ec3` para bases de pilar.
+- El solver se contrasta con OpenSees en dos pórticos (`tests/reference/`).
 - Se lanza `ValueError` con mecanismos, puntos fuera del plano X-Z, barras de longitud nula, referencias inexistentes y resortes negativos. Los nudos con todas las barras articuladas ya se resuelven.
 - Los modelos rechazan NaN e infinitos, Fu < Fy y propiedades eficaces mayores que las brutas.
 - `InternalForces.combination`, opcional. Un consumidor con la versión 0.1 rechaza el JSON que lo incluya, porque los modelos prohíben campos desconocidos.

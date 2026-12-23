@@ -44,6 +44,7 @@ def classify_connection_ec3(
     L: float,
     *,
     braced: bool = True,
+    Kb_over_Kc: float | None = None,
 ) -> dict:
     """Clasificación por rigidez rotacional según EN 1993-1-8 §5.2.2.5.
 
@@ -51,11 +52,17 @@ def classify_connection_ec3(
       - Nominalmente articulada (pinned): k_b <= 0.5
       - Rígida (rigid): k_b >= 8.0 (pórtico arriostrado) o k_b >= 25.0 (no arriostrado)
       - Semirrígida (semi-rigid): entre ambos límites.
+
+    El límite 25 exige además K_b/K_c >= 0.1 en todas las plantas, con K_b = I_b/L_b
+    y K_c = I_c/L_c. Pasa en `Kb_over_Kc` el valor más bajo; si no se cumple, la unión
+    no puede ser rígida. Sin ese dato, `Kb_Kc_checked` sale `False`.
     """
     if Sj_ini < 0.0:
         raise ValueError("Sj_ini debe ser >= 0")
     if EI <= 0.0 or L <= 0.0:
         raise ValueError("EI y L deben ser > 0")
+    if Kb_over_Kc is not None and not Kb_over_Kc >= 0.0:
+        raise ValueError("Kb_over_Kc debe ser >= 0")
     upper_bound = 8.0 if braced else 25.0
     lower_bound = 0.5
     if math.isinf(Sj_ini):
@@ -69,13 +76,59 @@ def classify_connection_ec3(
             classification = "rigid"
         else:
             classification = "semi-rigid"
+    if classification == "rigid" and not braced and Kb_over_Kc is not None and Kb_over_Kc < 0.1:
+        classification = "semi-rigid"
     return {
         "classification": classification,
         "kb_dimensionless": kb,
         "pinned_upper_bound": lower_bound,
         "rigid_lower_bound": upper_bound,
         "braced": braced,
+        "Kb_Kc_checked": braced or Kb_over_Kc is not None,
         "fixity_factor_gamma": fixity_factor_monforton_wu(Sj_ini, EI, L),
+    }
+
+
+def classify_column_base_ec3(
+    Sj_ini: float,
+    EIc: float,
+    Lc: float,
+    *,
+    braced: bool = False,
+    lambda0: float | None = None,
+) -> dict:
+    """Base de pilar rígida o no, según EN 1993-1-8 §5.2.2.5(2).
+
+    `Lc` es la altura de planta. `braced` significa que el arriostramiento reduce el
+    desplazamiento horizontal al menos un 80 %; entonces hace falta `lambda0`, la
+    esbeltez relativa del pilar supuesto biarticulado:
+      - lambda0 <= 0.5: rígida con cualquier rigidez
+      - 0.5 < lambda0 < 3.93: S_{j,ini} >= 7·(2·lambda0 − 1)·E·I_c/L_c
+      - lambda0 >= 3.93: S_{j,ini} >= 48·E·I_c/L_c
+    En el resto de pórticos, S_{j,ini} >= 30·E·I_c/L_c.
+
+    Devuelve `rigid` o `not-rigid`: la norma no da un límite inferior de base articulada.
+    """
+    if not Sj_ini >= 0.0:
+        raise ValueError("Sj_ini debe ser >= 0")
+    if not (EIc > 0.0 and Lc > 0.0):
+        raise ValueError("EIc y Lc deben ser > 0")
+    if not braced:
+        bound = 30.0
+    elif lambda0 is None or not lambda0 >= 0.0:
+        raise ValueError("con braced=True hace falta lambda0 >= 0")
+    elif lambda0 <= 0.5:
+        bound = 0.0
+    elif lambda0 < 3.93:
+        bound = 7.0 * (2.0 * lambda0 - 1.0)
+    else:
+        bound = 48.0
+    k = Sj_ini * Lc / EIc
+    return {
+        "classification": "rigid" if k >= bound * (1.0 - 1e-12) else "not-rigid",
+        "k_dimensionless": k,
+        "rigid_lower_bound": bound,
+        "braced": braced,
     }
 
 
