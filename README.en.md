@@ -2,7 +2,7 @@
 
 [Español](README.md) · **English**
 
-Structural data models (material, section, internal forces) in Pydantic v2, plus two member stiffness helpers.
+Structural data models (material, section, internal forces) in Pydantic v2, plus a simple elastic analysis of plane frames.
 
 [![CI](https://github.com/jmurgass99/loadpath/actions/workflows/ci.yml/badge.svg)](https://github.com/jmurgass99/loadpath/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -12,6 +12,7 @@ Structural data models (material, section, internal forces) in Pydantic v2, plus
 - `StructuralMaterial`, `FrameSection` and `InternalForces`: three validated models, with SI units in each field name and no unknown fields allowed.
 - JSON Schema of the models, to generate types in other languages (one example converts it to TypeScript).
 - Stiffness matrix of a tapered or haunched beam (piecewise EI(x)) and condensed stiffness of a beam with semi-rigid joints.
+- `solve_semantic_frame`: first-order elastic plane frame with semi-rigid joints and distributed loads; all members share E, A and I.
 
 ## Install
 
@@ -40,8 +41,8 @@ More cases in [`examples/`](examples).
 
 - No section or material catalog: it validates what it receives, it does not fill it in.
 - No code checks (design resistances, buckling, section classification).
-- It does not assemble or solve structures: `fea` gives element matrices.
-- `FrameSection` stores properties, not geometry, and does not distinguish class 4 sections.
+- The solver has no second order, 3D, load combinations or shear deformation.
+- `FrameSection` stores properties, not geometry; class 4 effective properties come from whoever creates it.
 
 Details are in [docs/LIMITACIONES.md](docs/LIMITACIONES.md) (in Spanish).
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0
+
+Correcciones que cambian resultados numéricos del solver de pórticos.
+
+- `solve_semantic_frame`: las cargas repartidas se condensan con los resortes de extremo. Antes se aplicaban los momentos de empotramiento perfecto y una viga biarticulada tenía momento en apoyos.
+- Los máximos de momento y desplazamiento incluyen el interior de cada subelemento; ya no dependen de `divisions`.
+- `max_displacement_mm` es el módulo del desplazamiento, no |ux| + |uz|.
+- Nuevo campo `braced` (por defecto `False`, k_b = 25). Antes se clasificaba siempre como arriostrado. Los pilares con resorte devuelven `not_classified`.
+- Se lanza `ValueError` con mecanismos, puntos fuera del plano X-Z, barras de longitud nula, referencias inexistentes y resortes negativos. Los nudos con todas las barras articuladas ya se resuelven.
+- Los modelos rechazan NaN e infinitos, Fu < Fy y propiedades eficaces mayores que las brutas.
+- `InternalForces.combination`, opcional. Un consumidor con la versión 0.1 rechaza el JSON que lo incluya, porque los modelos prohíben campos desconocidos.
+
 ## 0.1.1 — 2026-11-01
 
 Sin cambios de comportamiento en el paquete; revisión de documentación, ejemplos y tests.

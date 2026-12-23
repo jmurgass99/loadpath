@@ -3,15 +3,16 @@ con uniones semirrígidas (Monforton-Wu / EN 1993-1-8) y cargas distribuidas.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Tuple
 import math
 import numpy as np
 
 from .semi_rigid import (
     classify_connection_ec3,
-    fixity_factor_monforton_wu,
     semi_rigid_bending_stiffness,
+    semi_rigid_equivalent_loads,
+    semi_rigid_member_displacements,
 )
 
 
@@ -27,7 +28,19 @@ class GeometryMapping:
 
 @dataclass
 class SemanticFrameInput:
-    """Modelo semántico de pórtico con apoyos, cargas por barra y resortes rotacionales."""
+    """Modelo semántico de pórtico plano X-Z con apoyos, cargas y resortes rotacionales.
+
+    Todas las barras comparten E, A e I. Cada tupla de `points` es (x, y, z) en m, con
+    la misma y para todos. `supports` y `point_loads_kN` siguen el orden (x, z, giro);
+    el giro positivo va de x hacia z. `distributed_loads_kN_m` es perpendicular a la
+    barra, positiva hacia la izquierda al recorrerla del primer al segundo punto
+    (en una viga de izquierda a derecha, hacia arriba), y referida a su longitud.
+    `end_springs_kNm_rad` da (R_inicio, R_fin): 0 es rótula y `math.inf` unión continua.
+
+    `braced` elige el límite de unión rígida de EN 1993-1-8 §5.2.2.5: 8 si el
+    arriostramiento reduce el desplazamiento horizontal al menos un 80 %, 25 si no.
+    El valor por defecto es el exigente, porque este solver no modela arriostramientos.
+    """
 
     points: Dict[int, Tuple[float, float, float]]
     lines: Dict[int, Tuple[int, int]]
@@ -39,6 +52,7 @@ class SemanticFrameInput:
     A_mm2: float = 5_380.0
     I_mm4: float = 8.356e7
     divisions: int = 5
+    braced: bool = False
 
 
 def build_frame_mesh(inp: SemanticFrameInput) -> GeometryMapping:
@@ -87,121 +101,208 @@ def build_frame_mesh(inp: SemanticFrameInput) -> GeometryMapping:
     )
 
 
-def solve_semantic_frame(inp: SemanticFrameInput) -> Dict[str, object]:
-    """Ensambla y resuelve el pórtico subdividido en el plano X-Z considerando
-    resortes semirrígidos en extremos de barra semántica y cargas distribuidas.
-    """
-    mapping = build_frame_mesh(inp)
-    n_nodes = len(mapping.nodes)
-    n_dof = 3 * n_nodes  # [ux, uz, ry] en metros y radianes, fuerzas en N
+def _validate(inp: SemanticFrameInput) -> None:
+    """Rechaza lo que el solver plano no puede representar, en vez de ignorarlo."""
+    for name, value in (("E_MPa", inp.E_MPa), ("A_mm2", inp.A_mm2), ("I_mm4", inp.I_mm4)):
+        if not (math.isfinite(value) and value > 0.0):
+            raise ValueError(f"{name} debe ser finito y > 0")
+    if not all(math.isfinite(v) for c in inp.points.values() for v in c):
+        raise ValueError("las coordenadas deben ser finitas")
+    ys = [c[1] for c in inp.points.values()]
+    if ys and max(ys) - min(ys) > 1e-9:
+        raise ValueError("los puntos deben estar en un mismo plano X-Z (y constante)")
+    for line_id, ends in inp.lines.items():
+        if any(p not in inp.points for p in ends):
+            raise ValueError(f"la barra {line_id} usa un punto inexistente")
+        a, b = (inp.points[p] for p in ends)
+        if math.hypot(b[0] - a[0], b[2] - a[2]) < 1e-9:
+            raise ValueError(f"la barra {line_id} tiene longitud nula")
+    for what, refs, valid in (
+        ("apoyo", inp.supports, inp.points),
+        ("carga puntual", inp.point_loads_kN, inp.points),
+        ("carga repartida", inp.distributed_loads_kN_m, inp.lines),
+        ("resorte", inp.end_springs_kNm_rad, inp.lines),
+    ):
+        missing = [k for k in refs if k not in valid]
+        if missing:
+            raise ValueError(f"{what} en punto o barra inexistente: {missing}")
+    loads = [v for f in inp.point_loads_kN.values() for v in f]
+    if not all(math.isfinite(v) for v in [*loads, *inp.distributed_loads_kN_m.values()]):
+        raise ValueError("las cargas deben ser finitas")
+    if not all(r >= 0.0 for pair in inp.end_springs_kNm_rad.values() for r in pair):
+        raise ValueError("los resortes deben ser >= 0")
 
-    E = float(inp.E_MPa) * 1e6     # Pa
-    A = float(inp.A_mm2) * 1e-6    # m^2
-    I = float(inp.I_mm4) * 1e-12   # m^4
 
-    K = np.zeros((n_dof, n_dof), dtype=float)
-    F = np.zeros(n_dof, dtype=float)
+@dataclass
+class _Element:
+    """Subelemento ensamblado; magnitudes en ejes locales, N y m."""
 
-    for pt_id, (fx, fz, my) in inp.point_loads_kN.items():
-        if pt_id in mapping.point_to_nodes:
-            ni = mapping.point_to_nodes[pt_id]
-            F[3 * ni] += float(fx) * 1e3
-            F[3 * ni + 1] += float(fz) * 1e3
-            F[3 * ni + 2] += float(my) * 1e3
+    line_id: int
+    dofs: List[int]
+    T: np.ndarray
+    k: np.ndarray
+    f: np.ndarray       # cargas equivalentes ya condensadas
+    kb: np.ndarray      # flexión sin resortes
+    fb: np.ndarray      # cargas de biempotramiento sin condensar
+    springs: Tuple[float, float]
+    q: float
+    L: float
+    EI: float
 
-    elem_records = []
-    connection_classes: Dict[int, str] = {}
+    def internal_extremes(self, u: np.ndarray) -> Tuple[float, float, float]:
+        """|M| máx, |V| máx y desplazamiento máx del subelemento, incluido su interior."""
+        ul = self.T @ u[self.dofs]
+        fi = self.k @ ul - self.f
+        V0, M0, V1, M1 = fi[1], fi[2], fi[4], fi[5]
+        moment = max(abs(M0), abs(M1))
+        if self.q != 0.0:
+            x0 = -V0 / self.q  # cortante nulo: M(x) = −M0 + V0·x + q·x²/2
+            if 0.0 < x0 < self.L:
+                moment = max(moment, abs(-M0 + V0 * x0 + 0.5 * self.q * x0 ** 2))
 
+        # Deformada exacta (Hermite más solución particular de q), muestreada en 21 puntos
+        v0, t0, v1, t1 = semi_rigid_member_displacements(
+            self.kb, self.fb, ul[[1, 2, 4, 5]], *self.springs)
+        s = np.linspace(0.0, 1.0, 21)
+        L = self.L
+        v = (v0 * (1 - 3 * s**2 + 2 * s**3) + t0 * L * (s - 2 * s**2 + s**3)
+             + v1 * (3 * s**2 - 2 * s**3) + t1 * L * (s**3 - s**2)
+             + self.q * L**4 * s**2 * (1 - s)**2 / (24 * self.EI))
+        axial = ul[0] + s * (ul[3] - ul[0])
+        return moment, max(abs(V0), abs(V1)), float(np.max(np.hypot(axial, v)))
+
+
+def _assemble(inp: SemanticFrameInput, mapping: GeometryMapping):
+    """Rigidez global, cargas globales y subelementos. GDL [ux, uz, ry] por nudo."""
+    n_dof = 3 * len(mapping.nodes)
+    EI = float(inp.E_MPa) * float(inp.I_mm4) * 1e-6     # N·m²
+    EA = float(inp.E_MPa) * float(inp.A_mm2)            # N
+    K = np.zeros((n_dof, n_dof))
+    F = np.zeros(n_dof)
+
+    for pt_id, load in inp.point_loads_kN.items():
+        ni = mapping.point_to_nodes[pt_id]
+        F[3 * ni:3 * ni + 3] += np.array(load, dtype=float) * 1e3
+
+    elements: List[_Element] = []
     for line_id, el_indices in mapping.line_to_elements.items():
-        p1, p2 = inp.lines[line_id]
-        c_start = mapping.nodes[mapping.point_to_nodes[p1]]
-        c_end = mapping.nodes[mapping.point_to_nodes[p2]]
-        L_line_m = math.hypot(c_end[0] - c_start[0], c_end[2] - c_start[2]) or 1.0
-
-        s_pair = inp.end_springs_kNm_rad.get(line_id, (1e12, 1e12))
-        sj_i_Nm = float(s_pair[0]) * 1e3
-        sj_j_Nm = float(s_pair[1]) * 1e3
-        cls_info = classify_connection_ec3(
-            Sj_ini=min(sj_i_Nm, sj_j_Nm),
-            EI=E * I,
-            L=L_line_m,
-        )
-        connection_classes[line_id] = cls_info["classification"].replace("-", "_")
-
-        q_N_m = float(inp.distributed_loads_kN_m.get(line_id, 0.0)) * 1e3
-        n_el = len(el_indices)
-
-        for pos_idx, e_idx in enumerate(el_indices):
+        Ri, Rj = (float(r) * 1e3 for r in inp.end_springs_kNm_rad.get(line_id, (math.inf, math.inf)))
+        q = float(inp.distributed_loads_kN_m.get(line_id, 0.0)) * 1e3
+        for pos, e_idx in enumerate(el_indices):
             na, nb = mapping.elements[e_idx]
             ca, cb = mapping.nodes[na], mapping.nodes[nb]
-            dx = cb[0] - ca[0]
-            dz = cb[2] - ca[2]
-            L = math.hypot(dx, dz) or 1.0
-            c, s = dx / L, dz / L
+            L = math.hypot(cb[0] - ca[0], cb[2] - ca[2])
+            c, s = (cb[0] - ca[0]) / L, (cb[2] - ca[2]) / L
+            # El resorte solo existe en los extremos de la barra semántica
+            springs = (Ri if pos == 0 else math.inf, Rj if pos == len(el_indices) - 1 else math.inf)
 
-            # Apply rotational spring only at the first/last sub-element of the semantic line
-            ri_Nm = sj_i_Nm if pos_idx == 0 else math.inf
-            rj_Nm = sj_j_Nm if pos_idx == n_el - 1 else math.inf
-
-            k12 = 12.0 * E * I / (L ** 3)
-            k6 = 6.0 * E * I / (L ** 2)
-            k4 = 4.0 * E * I / L
-            k2 = 2.0 * E * I / L
-            Kb_base = np.array([
-                [k12, k6, -k12, k6],
-                [k6, k4, -k6, k2],
-                [-k12, -k6, k12, -k6],
-                [k6, k2, -k6, k4],
-            ], dtype=float)
-            k_b = semi_rigid_bending_stiffness(Kb_base, Ri=ri_Nm, Rj=rj_Nm)
-
-            ea_L = E * A / L
-            k_loc = np.zeros((6, 6), dtype=float)
-            k_loc[0, 0] = ea_L
-            k_loc[0, 3] = -ea_L
-            k_loc[3, 0] = -ea_L
-            k_loc[3, 3] = ea_L
+            kb = EI / L**3 * np.array([
+                [12.0, 6 * L, -12.0, 6 * L],
+                [6 * L, 4 * L**2, -6 * L, 2 * L**2],
+                [-12.0, -6 * L, 12.0, -6 * L],
+                [6 * L, 2 * L**2, -6 * L, 4 * L**2],
+            ])
+            fb = q * L * np.array([0.5, L / 12.0, 0.5, -L / 12.0])
             b_idx = [1, 2, 4, 5]
-            k_loc[np.ix_(b_idx, b_idx)] = k_b
+            k_loc = np.zeros((6, 6))
+            k_loc[np.ix_([0, 3], [0, 3])] = EA / L * np.array([[1.0, -1.0], [-1.0, 1.0]])
+            k_loc[np.ix_(b_idx, b_idx)] = semi_rigid_bending_stiffness(kb, *springs)
+            f_loc = np.zeros(6)
+            f_loc[b_idx] = semi_rigid_equivalent_loads(kb, fb, *springs)
 
-            T = np.array([
-                [c, s, 0, 0, 0, 0],
-                [-s, c, 0, 0, 0, 0],
-                [0, 0, 1, 0, 0, 0],
-                [0, 0, 0, c, s, 0],
-                [0, 0, 0, -s, c, 0],
-                [0, 0, 0, 0, 0, 1],
-            ], dtype=float)
-
-            dofs = [3 * na, 3 * na + 1, 3 * na + 2, 3 * nb, 3 * nb + 1, 3 * nb + 2]
+            T = np.zeros((6, 6))
+            T[:3, :3] = T[3:, 3:] = [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]
+            dofs = [*range(3 * na, 3 * na + 3), *range(3 * nb, 3 * nb + 3)]
             K[np.ix_(dofs, dofs)] += T.T @ k_loc @ T
+            F[dofs] += T.T @ f_loc
+            elements.append(_Element(line_id, dofs, T, k_loc, f_loc, kb, fb, springs, q, L, EI))
+    return K, F, elements
 
-            if abs(q_N_m) > 1e-9:
-                f_loc = np.array([0.0, 0.5 * q_N_m * L, q_N_m * L * L / 12.0, 0.0, 0.5 * q_N_m * L, -q_N_m * L * L / 12.0])
-                F[dofs] += T.T @ f_loc
-            else:
-                f_loc = np.zeros(6, dtype=float)
 
-            elem_records.append((line_id, dofs, k_loc, T, f_loc))
+def _free_dofs(inp: SemanticFrameInput, mapping: GeometryMapping, K: np.ndarray, F: np.ndarray) -> np.ndarray:
+    """GDL incógnita: sin apoyo y con rigidez.
 
-    fixed: List[int] = []
-    for pt_id, flags in inp.supports.items():
-        if pt_id in mapping.point_to_nodes:
-            ni = mapping.point_to_nodes[pt_id]
-            if flags[0]:
-                fixed.append(3 * ni)
-            if flags[1]:
-                fixed.append(3 * ni + 1)
-            if flags[2]:
-                fixed.append(3 * ni + 2)
+    Un nudo al que solo llegan rótulas no tiene rigidez de giro; ese giro no está
+    definido ni influye en las barras, así que se excluye (salvo que se cargue).
+    """
+    fixed = {3 * mapping.point_to_nodes[p] + d
+             for p, flags in inp.supports.items() for d in range(3) if flags[d]}
+    k_ref = float(np.max(np.diag(K)))
+    free = []
+    for d in range(len(F)):
+        if d in fixed:
+            continue
+        if d % 3 == 2 and K[d, d] <= 1e-12 * k_ref:
+            if F[d] != 0.0:
+                raise ValueError("mecanismo: momento aplicado en un nudo articulado")
+            continue
+        free.append(d)
+    return np.array(free, dtype=int)
 
-    all_dofs = np.arange(n_dof)
-    free = np.setdiff1d(all_dofs, np.unique(fixed))
-    u = np.zeros(n_dof, dtype=float)
+
+def _check_stable(inp: SemanticFrameInput) -> None:
+    """Detecta mecanismos: `np.linalg.solve` no siempre falla con una matriz singular.
+
+    Se mira con una división por barra, porque el condicionamiento crece con la
+    subdivisión pero la estabilidad no depende de ella. La matriz se escala por su
+    diagonal para que el umbral no dependa de unidades.
+    """
+    coarse = replace(inp, divisions=1)
+    mapping = build_frame_mesh(coarse)
+    K, F, _ = _assemble(coarse, mapping)
+    free = _free_dofs(coarse, mapping, K, F)
+    if free.size == 0:
+        return
+    Kff = K[np.ix_(free, free)]
+    d = np.diag(Kff)
+    if np.min(d) <= 0.0 or np.linalg.eigvalsh(Kff / np.sqrt(np.outer(d, d)))[0] < 1e-11:
+        raise ValueError("la estructura es un mecanismo: faltan apoyos o sobran rótulas")
+
+
+def _classify_line(inp: SemanticFrameInput, line_id: int) -> str:
+    """Clase de la unión menos rígida de la barra, o `not_classified` en pilares.
+
+    Los límites 0,5 y 8/25 son de uniones viga-pilar y usan EI/L de la viga; las
+    bases de pilar tienen criterio propio en la norma, que aquí no se comprueba.
+    """
+    if line_id not in inp.end_springs_kNm_rad:
+        return "rigid"
+    a, b = (inp.points[p] for p in inp.lines[line_id])
+    L = math.hypot(b[0] - a[0], b[2] - a[2])
+    if abs(b[0] - a[0]) < 1e-6 * L:
+        return "not_classified"
+    info = classify_connection_ec3(
+        Sj_ini=min(inp.end_springs_kNm_rad[line_id]),
+        EI=inp.E_MPa * inp.I_mm4 * 1e-9, L=L, braced=inp.braced)
+    return info["classification"].replace("-", "_")
+
+
+def solve_semantic_frame(inp: SemanticFrameInput) -> Dict[str, object]:
+    """Análisis elástico lineal de primer orden del pórtico en el plano X-Z.
+
+    Los máximos de momento, cortante y desplazamiento incluyen el interior de cada
+    subelemento, así que no dependen de `divisions`. Lanza `ValueError` si la entrada
+    no es representable o la estructura es un mecanismo.
+    """
+    _validate(inp)
+    _check_stable(inp)
+    mapping = build_frame_mesh(inp)
+    K, F, elements = _assemble(inp, mapping)
+    free = _free_dofs(inp, mapping, K, F)
+    u = np.zeros(len(F))
     if free.size > 0:
         u[free] = np.linalg.solve(K[np.ix_(free, free)], F[free])
+    reactions = (K @ u - F) / 1e3
 
-    reactions = K @ u - F
+    moment = {lid: 0.0 for lid in mapping.line_to_elements}
+    shear = dict(moment)
+    disp = 0.0
+    for el in elements:
+        m, v, d = el.internal_extremes(u)
+        moment[el.line_id] = max(moment[el.line_id], m / 1e3)
+        shear[el.line_id] = max(shear[el.line_id], v / 1e3)
+        disp = max(disp, d)
+
     deformed_positions: List[float] = []
     for i, (nx, ny, nz) in enumerate(mapping.nodes):
         deformed_positions.extend([
@@ -209,17 +310,6 @@ def solve_semantic_frame(inp: SemanticFrameInput) -> Dict[str, object]:
             round(ny, 6),
             round(nz + float(u[3 * i + 1]), 6),
         ])
-
-    line_max_moment_kNm: Dict[int, float] = {lid: 0.0 for lid in mapping.line_to_elements}
-    line_max_shear_kN: Dict[int, float] = {lid: 0.0 for lid in mapping.line_to_elements}
-    for lid, dofs, k_loc, T, f_eq in elem_records:
-        f_int = k_loc @ (T @ u[dofs]) - f_eq
-        v_max = max(abs(float(f_int[1])), abs(float(f_int[4]))) / 1e3
-        m_max = max(abs(float(f_int[2])), abs(float(f_int[5]))) / 1e3
-        if v_max > line_max_shear_kN[lid]:
-            line_max_shear_kN[lid] = round(v_max, 4)
-        if m_max > line_max_moment_kNm[lid]:
-            line_max_moment_kNm[lid] = round(m_max, 4)
 
     return {
         "nodes": [list(c) for c in mapping.nodes],
@@ -229,17 +319,12 @@ def solve_semantic_frame(inp: SemanticFrameInput) -> Dict[str, object]:
             "line_to_elements": mapping.line_to_elements,
         },
         "deformed_positions": deformed_positions,
-        "max_displacement_mm": round(float(np.max(np.abs(u[0::3]) + np.abs(u[1::3]))) * 1e3, 4),
-        "line_max_moment_kNm": line_max_moment_kNm,
-        "line_max_shear_kN": line_max_shear_kN,
-        "connection_classes": connection_classes,
+        "max_displacement_mm": round(disp * 1e3, 4),
+        "line_max_moment_kNm": {k: round(float(v), 4) for k, v in moment.items()},
+        "line_max_shear_kN": {k: round(float(v), 4) for k, v in shear.items()},
+        "connection_classes": {lid: _classify_line(inp, lid) for lid in mapping.line_to_elements},
         "base_reactions_kN": {
-            pt_id: [
-                round(float(reactions[3 * mapping.point_to_nodes[pt_id]]) / 1e3, 4),
-                round(float(reactions[3 * mapping.point_to_nodes[pt_id] + 1]) / 1e3, 4),
-                round(float(reactions[3 * mapping.point_to_nodes[pt_id] + 2]) / 1e3, 4),
-            ]
-            for pt_id in inp.supports
-            if pt_id in mapping.point_to_nodes
+            p: [round(float(r), 4) for r in reactions[3 * n:3 * n + 3]]
+            for p, n in ((p, mapping.point_to_nodes[p]) for p in inp.supports)
         },
     }
